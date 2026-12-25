@@ -14,6 +14,7 @@
   <img src="https://img.shields.io/badge/macOS-native-black?style=flat" alt="macOS native">
   <img src="https://img.shields.io/badge/tokens%20used-0-brightgreen?style=flat" alt="0 tokens used">
   <a href="https://github.com/andreevnikola/claude-ping/commits/main"><img src="https://img.shields.io/github/last-commit/andreevnikola/claude-ping?style=flat" alt="Last commit"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat" alt="MIT license"></a>
 </p>
 
 <p align="center">
@@ -71,7 +72,7 @@ They're fun to play with, too:
 
 - **Zero tokens.** No model calls, and nothing is added to your conversations. It's a small script and a small Mac app.
 - **Knows when to shut up.** Already looking at that session? Nothing happens. Quick back-and-forth? Nothing happens.
-- **Made for many sessions.** Each one has its own timer. Buddies take turns, questions first.
+- **Made for many sessions.** Each one has its own timer. There is never more than one buddy on screen: they take turns, questions first.
 - **Doesn't steal focus.** You can keep typing while it's there. Only the buddy itself takes clicks.
 - **Polite at night.** The sound is off from 22:30 to 06:00, unless you're wearing headphones.
 - **Private.** Everything happens on your Mac. Conversation text is never stored.
@@ -186,6 +187,9 @@ No. It doesn't ask for screen recording or accessibility access.
 **I clicked and it didn't open the right chat.**
 Opening a session, and knowing which one you're looking at, rely on undocumented parts of the Claude app, so an app update can break them. Please open an issue. For terminal sessions, a click brings your terminal to the front.
 
+**Does it say "done" after every step of a plan?**
+No. Only when Claude ends its turn, not for steps, tool calls or subagents. If Claude leaves commands running in the background, you may get one "done" when it pauses and one when everything has finished.
+
 **Approvals feel a bit late?**
 Claude Code reports a waiting approval after about 6 seconds. That's included in the 10.
 
@@ -197,12 +201,19 @@ Claude Code [hooks](https://code.claude.com/docs/en/hooks) run a small Python sc
 claude-ping         the script: hooks, timing, sound, commands
 buddy/main.swift    the creature: window, spring, clicks, poof
 tests/run.py        simulated sessions, about a minute
+tests/real.py       the real buddy and sound player, almost invisible
+tests/smooth.py     measures frame timing and the zoom
 ```
 
 ```bash
 python3 tests/run.py                # the script
+python3 tests/real.py               # the real app
 build/claude-buddy --selftest       # the spring
 ```
+
+## License
+
+[MIT](LICENSE)
 
 ---
 

@@ -2,7 +2,8 @@
 //
 //   claude-buddy --kind question|done --assets <dir> [--url <link>] [--app <bundle id>]
 //
-// Prints one word when it goes: clicked, dismissed (right-click), away (cursor left) or closed
+// Prints "shown", or "busy" if another buddy is on screen: there is never more than one, whoever
+// starts it. Then prints one word when it goes: clicked, dismissed (right-click), away (cursor left) or closed
 // (stdin was closed by claude-ping). Uses no special macOS permissions.
 import AppKit
 
@@ -16,12 +17,14 @@ struct Tuning {
     static let stiffness: CGFloat = 170
     static let damping: CGFloat = 11        // underdamped, so it wobbles
     static let velocityKick: CGFloat = 0.012
+    static let velocitySmoothing: CGFloat = 0.035  // seconds; evens out the jitter of a real mouse
     static let cursorGap: CGFloat = 10
 }
 
 struct Spring {
     var scale: CGFloat = 1
     var velocity: CGFloat = 0
+    var away: CGFloat = 0  // smoothed
 
     static func target(distance d: CGFloat, limit: CGFloat) -> CGFloat {
         if d <= Tuning.calmZone { return 1 }
@@ -30,9 +33,12 @@ struct Spring {
     }
 
     /// `away` is how fast the cursor moves away from the buddy, in points per second.
-    mutating func step(distance d: CGFloat, limit: CGFloat, away: CGFloat, dt: CGFloat) {
+    mutating func step(distance d: CGFloat, limit: CGFloat, away raw: CGFloat, dt: CGFloat) {
         let goal = Spring.target(distance: d, limit: limit)
-        let kick = d > Tuning.calmZone ? -Tuning.velocityKick * max(-4000, min(4000, away)) : 0
+        away += (max(-4000, min(4000, raw)) - away) * (1 - exp(-dt / Tuning.velocitySmoothing))
+        // Nothing inside the calm zone, then fading in, so crossing its edge does not jerk.
+        let grip = max(0, min(1, (d - Tuning.calmZone) / Tuning.calmZone))
+        let kick = -Tuning.velocityKick * away * grip
         var left = dt
         while left > 0 {
             let h = min(left, 1.0 / 240)
@@ -70,11 +76,27 @@ let bodyOnCanvas: [String: CGRect] = [
     "done": CGRect(x: 12, y: 25, width: 137, height: 132),
 ]
 
-func loadFrames(_ dir: String) -> [CGImage] {
-    let names = ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []).filter { $0.hasSuffix(".png") }.sorted()
-    return names.compactMap { name in
-        guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: dir + "/" + name) as CFURL, nil) else { return nil }
-        return CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+/// Frames are opened when needed and unpacked ahead of time in the background, so the buddy
+/// appears at once and a new one starting never holds anything up.
+final class Clip {
+    private let paths: [String]
+    private var images: [CGImage?]
+    private let lock = NSLock()
+    var count: Int { paths.count }
+
+    init(_ dir: String) {
+        let names = ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []).filter { $0.hasSuffix(".png") }.sorted()
+        paths = names.map { dir + "/" + $0 }
+        images = Array(repeating: nil, count: names.count)
+    }
+
+    subscript(i: Int) -> CGImage? {
+        lock.lock(); let ready = images[i]; lock.unlock()
+        if let ready { return ready }
+        guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: paths[i]) as CFURL, nil),
+              let img = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else { return nil }
+        lock.lock(); images[i] = img; lock.unlock()
+        return img
     }
 }
 
@@ -118,6 +140,12 @@ func poofFrames() -> [CGImage] {
 
 // MARK: - Window
 
+/// Holds a lock for as long as this process lives. False if another buddy has it.
+func onlyBuddy(_ path: String?) -> Bool {
+    let fd = open(path ?? NSTemporaryDirectory() + "claude-buddy.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+    return fd < 0 || flock(fd, LOCK_EX | LOCK_NB) == 0
+}
+
 final class BuddyView: NSView {
     var onLeft: () -> Void = {}
     var onRight: () -> Void = {}
@@ -133,13 +161,15 @@ final class Buddy: NSObject, NSApplicationDelegate {
 
     var panel: NSPanel!
     let art = CALayer()
-    var entrance: [CGImage] = [], loop: [CGImage] = [], poof: [CGImage] = []
+    var entrance = Clip(""), loop = Clip(""), poof: [CGImage] = []
     var rest = CGRect.zero          // the character on screen at full size
     var limit: CGFloat = 500
     var spring = Spring()
     var born = 0.0, last = 0.0, lastMove = 0.0, poofAt: Double?
     var lastDistance: CGFloat = 0, lastCursor = CGPoint.zero
-    var timer: Timer?, fast = false, dumped = 0
+    var timer: Timer?, link: AnyObject?, fast: Bool?, dumped = 0
+    var trace: FileHandle?
+    let environment = ProcessInfo.processInfo.environment
 
     init(kind: String, assets: String, url: String?, app: String?) {
         self.kind = kind; self.assets = assets; self.url = url; self.app = app
@@ -158,23 +188,14 @@ final class Buddy: NSObject, NSApplicationDelegate {
     var lastCursorRead = CGPoint.zero
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        entrance = loadFrames("\(assets)/\(kind)-entrance")
-        loop = loadFrames("\(assets)/\(kind)-loop")
-        poof = poofFrames()
-        guard let body = bodyOnCanvas[kind], !loop.isEmpty else {
+        guard onlyBuddy(environment["CLAUDE_BUDDY_LOCK"]) else { print("busy"); exit(0) }
+        entrance = Clip("\(assets)/\(kind)-entrance")
+        loop = Clip("\(assets)/\(kind)-loop")
+        guard bodyOnCanvas[kind] != nil, loop.count > 0 else {
             FileHandle.standardError.write("claude-buddy: no art for \(kind) in \(assets)\n".data(using: .utf8)!)
             exit(3)
         }
-        let p = cursor()
-        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(p, $0.frame, false) }) ?? NSScreen.main else { exit(3) }
-        limit = screen.frame.width * Tuning.awayFraction
-        rest = place(body: body.size, cursor: p, screen: screen.visibleFrame)
-
-        // The window is larger than the art, so the wobble and the poof are never cut off.
-        let side = Tuning.canvas * 1.6, c = Tuning.canvas
-        let canvasOrigin = CGPoint(x: rest.minX - body.minX, y: rest.minY - (c - body.maxY))
-        let frame = CGRect(x: canvasOrigin.x - (side - c) / 2, y: canvasOrigin.y - (side - c) / 2, width: side, height: side)
-        panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
@@ -183,24 +204,38 @@ final class Buddy: NSObject, NSApplicationDelegate {
         panel.ignoresMouseEvents = true
         panel.animationBehavior = .none
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        let view = BuddyView(frame: CGRect(origin: .zero, size: frame.size))
+        let view = BuddyView(frame: .zero)
         view.wantsLayer = true
         view.onLeft = { [weak self] in self?.click() }
         view.onRight = { [weak self] in self?.leave("dismissed") }
-        // Scale around the middle of the character, not of the canvas.
-        art.anchorPoint = CGPoint(x: body.midX / c, y: 1 - body.midY / c)
-        art.bounds = CGRect(x: 0, y: 0, width: c, height: c)
-        art.position = CGPoint(x: rest.midX - frame.minX, y: rest.midY - frame.minY)
-        art.magnificationFilter = .nearest
-        art.minificationFilter = .linear
+        art.bounds = CGRect(x: 0, y: 0, width: Tuning.canvas, height: Tuning.canvas)
+        art.minificationFilter = .trilinear
         view.layer!.addSublayer(art)
         panel.contentView = view
+        if environment["CLAUDE_BUDDY_FAINT"] != nil { panel.alphaValue = 0.01 }  // tests
 
+        guard settle() else { exit(3) }
         born = now; last = born; lastMove = born
-        lastCursor = p; lastDistance = distance(from: p, to: rest)
         tick()
         panel.orderFrontRegardless()
         setFast(true)
+        print("shown"); fflush(stdout)
+
+        let entrance = self.entrance, loop = self.loop
+        DispatchQueue.global(qos: .userInitiated).async {
+            for i in 0..<entrance.count { _ = entrance[i] }
+            for i in 0..<loop.count { _ = loop[i] }
+            let smoke = poofFrames()
+            DispatchQueue.main.async { self.poof = smoke }
+        }
+        // Wake up on the first movement instead of at the next slow update.
+        let wake: (NSEvent) -> Void = { [weak self] _ in self?.setFast(true) }
+        NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged], handler: wake)
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.poofAt == nil else { return }
+            // Its display was unplugged or resized: come to the cursor again.
+            if !NSScreen.screens.contains(where: { $0.frame.contains(self.rest) }) { _ = self.settle() }
+        }
 
         // claude-ping closes our stdin when you have seen or answered it, or if claude-ping itself is gone.
         DispatchQueue.global().async {
@@ -209,17 +244,47 @@ final class Buddy: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 60 updates a second while something moves, 15 while it just sits there.
-    func setFast(_ on: Bool) {
-        if timer != nil && fast == on { return }
-        fast = on
-        timer?.invalidate()
-        let t = Timer(timeInterval: on ? 1.0 / 60 : 1.0 / 15, repeats: true) { [weak self] _ in self?.tick() }
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
+    /// Take a place next to the cursor.
+    func settle() -> Bool {
+        let p = cursor(), body = bodyOnCanvas[kind]!, c = Tuning.canvas
+        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(p, $0.frame, false) }) ?? NSScreen.main else { return false }
+        limit = screen.frame.width * Tuning.awayFraction
+        rest = place(body: body.size, cursor: p, screen: screen.visibleFrame)
+        // Whole points, so every pixel of the art lands exactly on screen pixels.
+        rest.origin = CGPoint(x: rest.minX.rounded(), y: rest.minY.rounded())
+        // The window is larger than the art, so the wobble and the poof are never cut off.
+        let side = c * 1.6, margin = (side - c) / 2
+        let frame = CGRect(x: rest.minX - body.minX - margin, y: rest.minY - (c - body.maxY) - margin, width: side, height: side)
+        panel.setFrame(frame, display: false)
+        // Scale around the middle of the character, not of the canvas.
+        art.anchorPoint = CGPoint(x: body.midX / c, y: 1 - body.midY / c)
+        art.position = CGPoint(x: rest.midX - frame.minX, y: rest.midY - frame.minY)
+        lastCursor = p; lastDistance = distance(from: p, to: rest)
+        return true
     }
 
-    func tick() {
+    /// In step with the display while something moves, about 15 updates a second while it just sits there.
+    func setFast(_ on: Bool) {
+        if fast == on { return }
+        fast = on
+        if #available(macOS 14, *) {
+            if link == nil {
+                let l = panel.contentView!.displayLink(target: self, selector: #selector(tick))
+                l.add(to: .main, forMode: .common)
+                link = l
+            }
+            (link as! CADisplayLink).preferredFrameRateRange = on
+                ? CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+                : CAFrameRateRange(minimum: 10, maximum: 20, preferred: 15)
+        } else {
+            timer?.invalidate()
+            let t = Timer(timeInterval: on ? 1.0 / 60 : 1.0 / 15, repeats: true) { [weak self] _ in self?.tick() }
+            RunLoop.main.add(t, forMode: .common)
+            timer = t
+        }
+    }
+
+    @objc func tick() {
         let t = now, dt = CGFloat(min(0.1, max(0.001, t - last)))
         last = t
         CATransaction.begin()
@@ -228,6 +293,7 @@ final class Buddy: NSObject, NSApplicationDelegate {
 
         if let start = poofAt {
             let i = Int((t - start) / 0.055)
+            if poof.isEmpty { poof = poofFrames() }
             if i >= poof.count { exit(0) }
             art.contents = poof[i]
             return
@@ -239,6 +305,9 @@ final class Buddy: NSObject, NSApplicationDelegate {
         if p != lastCursor { lastMove = t }
         lastCursor = p; lastDistance = d
         art.transform = CATransform3DMakeScale(spring.scale, spring.scale, 1)
+        // Crisp pixels at full size, even ones at sizes in between.
+        art.magnificationFilter = abs(spring.scale - 1) < 0.004 ? .nearest : .linear
+        writeTrace(d)
 
         // Only the character itself takes clicks; everything around it stays usable.
         let s = spring.scale
@@ -247,14 +316,12 @@ final class Buddy: NSObject, NSApplicationDelegate {
 
         let age = t - born, entranceTime = Double(entrance.count) / 24
         if age < entranceTime {
-            art.contents = entrance[min(entrance.count - 1, Int(age * 24))]
+            if let f = entrance[min(entrance.count - 1, Int(age * 24))] { art.contents = f }
         } else {
-            art.contents = loop[Int((age - entranceTime) * 12.5) % loop.count]
+            if let f = loop[Int((age - entranceTime) * 12.5) % loop.count] { art.contents = f }
         }
-        if panel != nil {
-            let still = t - lastMove > 1 && spring.settled(at: Spring.target(distance: d, limit: limit))
-            setFast(!still || age < entranceTime)
-        }
+        let still = t - lastMove > 1 && spring.settled(at: Spring.target(distance: d, limit: limit))
+        if fast != nil { setFast(!still || age < entranceTime) }
     }
 
     func click() {
@@ -278,9 +345,20 @@ final class Buddy: NSObject, NSApplicationDelegate {
         let at = art.position
         CATransaction.begin(); CATransaction.setDisableActions(true)
         art.anchorPoint = CGPoint(x: 0.5, y: 0.5); art.position = at
+        if poof.isEmpty { poof = poofFrames() }
         art.contents = poof[0]
         CATransaction.commit()
         setFast(true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { exit(0) }  // the display may be asleep
+    }
+
+    func writeTrace(_ d: CGFloat) {
+        guard let path = environment["CLAUDE_BUDDY_TRACE"] else { return }
+        if trace == nil {
+            FileManager.default.createFile(atPath: path, contents: nil)
+            trace = FileHandle(forWritingAtPath: path)
+        }
+        trace?.write(String(format: "%.5f %.2f %.5f\n", Date().timeIntervalSince1970, Double(d), Double(spring.scale)).data(using: .utf8)!)
     }
 
     func dump() {
@@ -320,6 +398,38 @@ func selftest() -> Never {
         check(String(format: "settles after a %.2f s move", Double(seconds)), abs(s.scale - Spring.target(distance: 300, limit: lim)) < 0.005)
         return Spring.target(distance: 300, limit: lim) - low
     }
+    // A real mouse reports in uneven bursts; a steady move away must still shrink steadily.
+    var noisy = Spring(), wrong = 0, before: CGFloat = 1, prev: CGFloat = 0
+    for i in 0..<60 {
+        let d = CGFloat(i % 2 == 0 ? i : i - 1) * 6
+        noisy.step(distance: d, limit: lim, away: (d - prev) * 60, dt: 1.0 / 60)
+        if noisy.scale > before + 0.0001 { wrong += 1 }
+        before = noisy.scale; prev = d
+    }
+    check("jittery mouse, steady zoom", wrong == 0)
+    // Every distance settles on its own size, whatever the display's refresh rate.
+    var worst: CGFloat = 0
+    for hz: CGFloat in [15, 60, 120] {
+        for d: CGFloat in stride(from: 0, through: lim, by: 20) {
+            var s = Spring()
+            for i in 0..<Int(hz * 4) { s.step(distance: d, limit: lim, away: i == 0 ? d * hz : 0, dt: 1 / hz) }
+            worst = max(worst, abs(s.scale - Spring.target(distance: d, limit: lim)))
+        }
+    }
+    check(String(format: "every distance settles at its size (worst error %.4f)", Double(worst)), worst < 0.003)
+    // In and out over and over at changing speeds: never out of bounds, always back to full size.
+    var play = Spring(), low: CGFloat = 1, high: CGFloat = 1
+    for round in 1...200 {
+        let frames = 4 + round * 7 % 60, far = CGFloat(60 + round * 37 % 400)
+        for leg in 0..<2 { for f in 1...frames {
+            let x = far * CGFloat(f) / CGFloat(frames), d = leg == 0 ? x : far - x
+            play.step(distance: d, limit: lim, away: (leg == 0 ? 1 : -1) * far / CGFloat(frames) * 60, dt: 1.0 / 60)
+            low = min(low, play.scale); high = max(high, play.scale)
+        } }
+    }
+    for _ in 0..<240 { play.step(distance: 0, limit: lim, away: 0, dt: 1.0 / 60) }
+    check(String(format: "200 trips stay in bounds (%.2f to %.2f) and end at full size", Double(low), Double(high)),
+          low > 0.15 && high < 1.3 && abs(play.scale - 1) < 0.001)
     let quick = overshoot(0.12), slow = overshoot(1.5)
     check(String(format: "faster move bounces more (%.3f > %.3f)", Double(quick), Double(slow)), quick > slow + 0.03)
     let scr = CGRect(x: 0, y: 0, width: 1440, height: 900), b = CGSize(width: 137, height: 132)

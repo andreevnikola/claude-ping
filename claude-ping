@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import signal
 import struct
 import subprocess
@@ -377,6 +378,16 @@ class Buddy:
             argv += ["--app", self.terminal]
         self.process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL)
+        word = b""
+        if select.select([self.process.stdout], [], [], 5)[0]:
+            word = self.process.stdout.readline().strip()
+        if word == b"busy":  # one is on screen that did not come from here, such as a preview
+            self.process.wait()
+            self.process = None
+            turn.close()
+            return False
+        if word != b"shown":
+            self.process.kill()
         if self.kind == "question":
             fcntl.flock(self.queue, fcntl.LOCK_UN)
         return True
@@ -442,7 +453,10 @@ def alert(kind, session, origin, since, asked, app_id, terminal):
                 continue
             if not (wants_buddy or wants_sound or buddy.process):
                 return
-            time.sleep(1 if now - asked < 300 else 2)
+            due = [asked + cfg["%s_%s_after" % (what, kind)] - time.time()
+                   for what, wanted in (("buddy", wants_buddy and not shown), ("sound", wants_sound)) if wanted]
+            nap = min([1 if now - asked < 300 else 2] + [d for d in due if d > 0])
+            time.sleep(max(0.05, nap))
     finally:
         buddy.close()
 
@@ -479,7 +493,8 @@ def decide(ev, d, s, now, session):
         s["turn"] = now
         if machine:
             return None, None, "automatic prompt, timer kept"
-        s.update(prompt=now, requests=[], question_at=0, human=now, app=app_session(session))
+        s.update(prompt=now, requests=[], question_at=0, human=now, app=app_session(session),
+                 old_tasks=s.get("tasks", []), done_before=False)
         # A terminal session is typed into the app that is in front right now.
         s["terminal"] = "" if s["app"] else front_app()
         return None, None, "timer started"
@@ -530,6 +545,12 @@ def decide(ev, d, s, now, session):
                 t.get("type") in ("subagent", "workflow") and t.get("status") in ("running", "pending")
                 for t in d.get("background_tasks") or [] if isinstance(t, dict)):
             return None, None, "silent: paused, subagents still working"
+        # Claude is woken after each background command, and each time the turn "ends" again.
+        # Say done once, then not again until those commands are finished. Commands that were
+        # already running before your prompt, such as a dev server, do not count.
+        s["tasks"] = [t.get("id") for t in d.get("background_tasks") or [] if isinstance(t, dict)]
+        if kind == "done" and s.get("done_before") and set(s["tasks"]) - set(s.get("old_tasks", [])):
+            return None, None, "silent: already said done, background work still running"
     else:
         return None, None, "ignored"
 
@@ -545,6 +566,7 @@ def decide(ev, d, s, now, session):
         s["question_at"] = now
     if ev == "Stop":
         s["spoke"] = kind
+        s["done_before"] = s.get("done_before") or kind == "done"
     s["alert"], s["asked"] = now, asked_at
     if "app" not in s:  # the prompt was sent before this version was installed
         s["app"] = app_session(session)
@@ -719,7 +741,8 @@ def main(argv):
             p = subprocess.Popen([BUDDY, "--kind", kind, "--assets", os.path.join(BASE, "frames"),
                                   "--url", "claude://code/main-window"],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-            print("  -> " + p.stdout.read().decode().strip())
+            word = p.stdout.read().decode().split()[-1:]
+            print("  -> " + ("another buddy is on screen, react to that one first" if word == ["busy"] else "".join(word)))
             p.wait()
     elif cmd == "mode":
         if argv[1:2] and argv[1] in ("both", "buddy", "sound"):

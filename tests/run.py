@@ -34,7 +34,7 @@ t('done over limit',[D],L(3.3),X)
 t('same stop twice',[D],L(3.3),X,X)
 t('text question, no Done',[Q],L(1.3),S('Built it.\n\n**Shall I deploy?**'))
 t('text question + options, past done limit',[Q],L(3.3),S('Which one?\n\n1. A\n2. B'))
-t('two prompts, two questions',[Q,Q],L(1.3),A,L(1.3),A)
+t('two prompts, two questions',[Q,Q],L(1.3),A,W(1.5),L(1.3),A)
 t('rhetorical question mid-text',[D],L(3.3),S('Why did it fail? The token expired. Fixed.'))
 t('stop hook continuation',[D],L(3.3),S('ok'),S('ok again',stop_hook_active=True))
 t('app question box',[Q],L(3.3),lambda c:c.box(ask='Which?'),X)
@@ -111,6 +111,8 @@ import os,sys,time,select
 H=os.environ['CLAUDE_PING_HOME']; a=sys.argv; k=a[a.index('--kind')+1]
 w=lambda s:open(H+'/spoken','a').write(s+'\\n')
 if os.path.exists(H+'/crash'): sys.exit(3)
+if os.path.exists(H+'/busy'): print('busy'); sys.exit(0)
+print('shown',flush=True)
 w('buddy '+k+((' '+a[-1]) if os.path.exists(H+'/args') else ''))
 while True:
   if select.select([sys.stdin],[],[],.05)[0] and not os.read(0,9): w('poof'); print('closed'); break
@@ -155,6 +157,23 @@ t('terminal session: looking at the terminal',[],BD(),E(host=''),look(TM),L(1.3)
 def forget(c):
   p=c.H+'/sessions/A.json'; d=json.load(open(p)); d.pop('app',None); d.pop('terminal',None); json.dump(d,open(p,'w'))
 t('prompt from an older version, looking at it: silent',[],BD(),look(CB),L(1.3),forget,A,W(6))
+# --- plans, background work, several buddies
+def plan(c):  # what a turn that works through a plan looks like from the outside
+  for n in range(4):
+    c.ev('PreToolUse',tool_name='mcp__ccd_turn__update_plan',tool_input={'advance':True})
+    c.ev('PostToolUse',tool_name='Bash',tool_input={}); c.ev('TaskCompleted',task_id=str(n)); c.ev('SubagentStop',agent_id='x')
+    c.ev('Stop',agent_id='x',last_assistant_message='step done'); time.sleep(.2)
+SH=lambda *ids:[{'id':i,'type':'shell','status':'running'} for i in ids]
+WAKE=lambda c:c.P(prompt='<task-notification>x')
+t('plan steps: no done until the turn ends',['mark','buddy done'],BD(mode='buddy'),L(3.3),plan,W(3),MARK,X,W(2.5))
+t('plan steps: nothing else is said',['buddy done','clicked'],BD(mode='buddy'),L(3.3),plan,X,W(2.3),do('clicked'),W(3))
+t('background steps: done once, then when all is finished',['buddy done','clicked','mark','buddy done'],BD(mode='buddy'),L(3.3),S('started',background_tasks=SH('a','b')),W(2.3),do('clicked'),W(1.2),WAKE,S('a ok',background_tasks=SH('b')),W(2.5),MARK,WAKE,S('all ok'),W(2.5))
+t('dev server from before does not count',['buddy done','clicked','buddy done'],BD(mode='buddy'),L(.1),S('up',background_tasks=SH('srv')),L(3.3),S('one',background_tasks=SH('srv')),W(2.3),do('clicked'),W(1.2),WAKE,S('two',background_tasks=SH('srv')),W(2.5))
+t('preview on screen: waits, then shows',['mark','buddy question'],BD(mode='buddy'),touch('busy'),L(1.3),A,W(3),MARK,lambda c:os.unlink(c.H+'/busy'),W(2.5))
+t('same session asks again: replaces the buddy',['buddy question','poof','buddy question'],BD(mode='buddy'),L(1.3),A,W(6),A,W(3))
+t('sound waits for its time while the buddy is visible',['buddy question','mark',Q],BD(sq=6),L(1.3),A,W(5),MARK,W(3))
+t('done: buddy visible, sound plays',['buddy done',D],BD(),L(3.3),X,W(6))
+t('away before the sound: no sound',['buddy question','away'],BD(),L(1.3),A,W(2.3),do('away'),W(4))
 def go(i):
   name,want,steps=cases[i]; c=C(i)
   try:
