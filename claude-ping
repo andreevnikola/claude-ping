@@ -1,8 +1,8 @@
 #!/usr/bin/python3 -IS
-"""claude-ping: play a fixed sound when Claude Code needs you or finishes a long task.
+"""claude-ping: a buddy and a sound for when Claude Code needs you or finishes a long task.
 
-Commands: on | off | status | test | install | uninstall
-Internal: hook (called by Claude Code, JSON on stdin), _speak (detached speaker)
+Commands: on | off | status | test | buddy | mode | install | uninstall
+Internal: hook (called by Claude Code, JSON on stdin), _alert (detached, one per event)
 
 The hook prints nothing and always exits 0. Conversation text is only inspected
 in memory (does the last message end with a question?) and is never stored or spoken.
@@ -25,14 +25,19 @@ SETTINGS = os.environ.get("CLAUDE_PING_SETTINGS") or os.path.join(HOME, ".claude
 STATE = os.path.join(BASE, "sessions")
 OFF = os.path.join(BASE, "off")
 CONFIG = os.path.join(BASE, "config.json")
+BUDDY = os.environ.get("CLAUDE_PING_BUDDY") or os.path.join(BASE, "claude-buddy")
+APP_SESSIONS = os.environ.get("CLAUDE_PING_APP_SESSIONS") or os.path.join(
+    HOME, "Library", "Application Support", "Claude", "claude-code-sessions")
 LOG = os.path.join(BASE, "log")
 
 PHRASES = {"question": "I have a question", "done": "Done"}
 DEFAULTS = {"question_seconds": 60, "done_seconds": 600,
-            # wait this long before speaking; looking at Claude meanwhile cancels the sound
-            "question_grace_seconds": 12, "done_grace_seconds": 25,
+            # seconds after the event; opening that session meanwhile cancels both
+            "buddy_question_after": 10, "buddy_done_after": 50,
+            "sound_question_after": 30, "sound_done_after": 120,
+            "mode": "both",  # both, buddy or sound
             "voice": "Karen",
-            "quiet_apps": ["com.anthropic.claudefordesktop"],  # silent while one of these is in front
+            "quiet_apps": ["com.anthropic.claudefordesktop"],  # the Claude app
             "sounds": {"question": "question.mp3", "done": "done.mp3"},  # in ~/.claude-ping
             "quiet_from": "22:30", "quiet_to": "06:00",  # silent then, except through headphones
             # volume while playing, in percentage points; one volume bar is 6.25
@@ -254,8 +259,60 @@ def say(kind):
     return False
 
 
-def in_quiet_app():
-    return front_app() in (config().get("quiet_apps") or [])
+def app_records():
+    """Paths of the Claude app's session records, newest change first."""
+    found = []
+    try:
+        for a in os.scandir(APP_SESSIONS):
+            for b in os.scandir(a.path) if a.is_dir() else ():
+                for f in os.scandir(b.path) if b.is_dir() else ():
+                    if f.name.startswith("local_") and f.name.endswith(".json"):
+                        found.append((f.stat().st_mtime, f.path))
+    except OSError:
+        pass
+    return [p for _, p in sorted(found, reverse=True)]
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def app_session(cli_session):
+    """The Claude app's own id (local_...) for this session, or "" for terminal sessions."""
+    host = os.environ.get("CLAUDE_CODE_HOST_SESSION_ID") or ""
+    if not host:
+        for path in app_records():
+            d = read_json(path)
+            if d.get("cliSessionId") == cli_session:
+                host = str(d.get("sessionId") or "")
+                break
+    return host if re.match(r"local_[A-Za-z0-9-]{1,64}$", host) else ""
+
+
+def looking_at(app_id, terminal):
+    """Is this very session in front of you? In doubt while Claude is in front: yes."""
+    front = front_app()
+    if not app_id:
+        return bool(front) and front == terminal
+    if front not in (config().get("quiet_apps") or []):
+        return False
+    ours, others = None, 0
+    for path in app_records():
+        name = os.path.basename(path)[:-5]
+        # A record is rewritten when its session is opened, so older files cannot be newer looks.
+        if ours is not None and os.path.getmtime(path) * 1000 < ours:
+            break
+        seen = read_json(path).get("lastFocusedAt") or 0
+        if name == app_id:
+            ours = seen
+        else:
+            others = max(others, seen)
+    return not ours or ours >= others
 
 
 def overtaken(kind, session, origin, since):
@@ -266,6 +323,8 @@ def overtaken(kind, session, origin, since):
             s = json.load(f)
     except (OSError, ValueError):
         return None
+    if s.get("alert", 0) > since:
+        return "a newer alert took over"
     if s.get("human", 0) > since:
         return "you already responded"
     if kind == "done" and s.get("turn", 0) > since:
@@ -275,33 +334,117 @@ def overtaken(kind, session, origin, since):
     return None
 
 
-def speak(kind, session, origin, since, deadline):
-    """Runs detached, so the hook itself never waits for the grace period or speech."""
-    while True:
-        reason = overtaken(kind, session, origin, since)
-        if not reason and in_quiet_app():
-            reason = "you looked at Claude"
-        if reason:
-            return log(session, "speech", None, "silent: " + reason)
-        left = deadline - time.time()
-        if left <= 0:
-            break
-        time.sleep(min(1, left))
-    if left < -60:  # the Mac slept through it
-        return log(session, "speech", None, "silent: too late")
+def play(kind, session):
     lock = speaker_lock()
     if not lock:
-        return log(session, "speech", None, "silent: speaker busy")
+        return log(session, "sound", None, "silent: speaker busy")
     with lock:
-        if os.path.exists(OFF):
-            return log(session, "speech", None, "silent: off")
         if quiet_hours() and not headphones():
-            return log(session, "speech", None, "silent: quiet hours, no headphones")
+            return log(session, "sound", None, "silent: quiet hours, no headphones")
         audible, why = sound()
         if not audible:
-            return log(session, "speech", None, "silent: sound " + why)
+            return log(session, "sound", None, "silent: sound " + why)
         ok = say_loud(kind)
-        log(session, "speech", None, ("played: " + kind) if ok else "playing failed")
+        log(session, "sound", None, ("played: " + kind) if ok else "playing failed")
+
+
+class Buddy:
+    """The creature on screen. One at a time across all sessions, questions first."""
+
+    def __init__(self, kind, app_id, terminal):
+        self.kind, self.app_id, self.terminal = kind, app_id, terminal
+        self.process = self.turn = self.queue = None
+
+    def try_show(self):
+        if self.queue is None:
+            self.queue = open(os.path.join(BASE, "buddy-questions.lock"), "a")
+            if self.kind == "question":
+                fcntl.flock(self.queue, fcntl.LOCK_SH)  # tells "done" buddies to wait
+        turn = open(os.path.join(BASE, "buddy.lock"), "a")
+        try:
+            if self.kind == "done":
+                fcntl.flock(self.queue, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(self.queue, fcntl.LOCK_UN)
+            fcntl.flock(turn, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            turn.close()
+            return False
+        self.turn = turn
+        argv = [BUDDY, "--kind", self.kind, "--assets", os.path.join(BASE, "frames")]
+        if self.app_id:
+            argv += ["--url", "claude://code/continue?session=" + self.app_id]
+        elif self.terminal:
+            argv += ["--app", self.terminal]
+        self.process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL)
+        if self.kind == "question":
+            fcntl.flock(self.queue, fcntl.LOCK_UN)
+        return True
+
+    def gone(self):
+        """None while it is there, else what you did (or "failed")."""
+        if self.process is None or self.process.poll() is None:
+            return None
+        word = self.process.stdout.read().decode("utf-8", "replace").strip()
+        self.turn.close()
+        return word or "failed"
+
+    def close(self):
+        """Closing its stdin makes it poof."""
+        for f in (self.process and self.process.stdin, self.queue):
+            if f:
+                f.close()
+        if self.process:
+            try:
+                self.process.wait(5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+            self.turn.close()
+
+
+def alert(kind, session, origin, since, asked, app_id, terminal):
+    """One detached process per event: the buddy first, then the sound, until you react."""
+    buddy, shown, played = Buddy(kind, app_id, terminal), False, False
+    try:
+        while True:
+            cfg = config()
+            reason = overtaken(kind, session, origin, since)
+            if not reason and os.path.exists(OFF):
+                reason = "off"
+            if not reason and looking_at(app_id, terminal):
+                reason = "you are looking at that session"
+            if reason:
+                return log(session, "alert", None, "ended: " + reason)
+            now = time.time()
+            word = buddy.gone()
+            if word and word != "failed":
+                return log(session, "buddy", None, word)
+            if word:
+                log(session, "buddy", None, "failed, sound only")
+                buddy.process = None
+            wants_buddy = cfg["mode"] != "sound" and not shown
+            wants_sound = cfg["mode"] != "buddy" and not played
+            if wants_buddy and now >= asked + cfg["buddy_%s_after" % kind]:
+                try:
+                    shown = buddy.try_show()
+                except OSError:
+                    shown = True
+                    log(session, "buddy", None, "cannot start")
+                if shown and buddy.process:
+                    log(session, "buddy", None, "shown: " + kind)
+            late = now - (asked + cfg["sound_%s_after" % kind])
+            if wants_sound and late >= 0:
+                played = True
+                if late > 60:  # the Mac slept through it
+                    log(session, "sound", None, "silent: too late")
+                else:
+                    play(kind, session)
+                continue
+            if not (wants_buddy or wants_sound or buddy.process):
+                return
+            time.sleep(1 if now - asked < 300 else 2)
+    finally:
+        buddy.close()
 
 
 def ends_with_question(text):
@@ -326,7 +469,7 @@ def pick_request(requests, now):
     return (main or window or fresh[-1:] or [None])[0]
 
 
-def decide(ev, d, s, now):
+def decide(ev, d, s, now, session):
     """Update session state s. Return (kind or None, elapsed, reason)."""
     cfg = config()
 
@@ -336,7 +479,9 @@ def decide(ev, d, s, now):
         s["turn"] = now
         if machine:
             return None, None, "automatic prompt, timer kept"
-        s.update(prompt=now, requests=[], question_at=0, human=now)
+        s.update(prompt=now, requests=[], question_at=0, human=now, app=app_session(session))
+        # A terminal session is typed into the app that is in front right now.
+        s["terminal"] = "" if s["app"] else front_app()
         return None, None, "timer started"
 
     prompt = s.get("prompt")
@@ -400,9 +545,8 @@ def decide(ev, d, s, now):
         s["question_at"] = now
     if ev == "Stop":
         s["spoke"] = kind
-    grace = cfg[kind + "_grace_seconds"]
-    s["deadline"] = max(asked_at + grace, now)
-    return kind, elapsed, "%s, sound in %ds unless you look" % (kind, round(s["deadline"] - now))
+    s["alert"], s["asked"] = now, asked_at
+    return kind, elapsed, "%s, alert starts" % kind
 
 
 def hook():
@@ -432,7 +576,7 @@ def hook():
             s.setdefault("requests", []).append({"t": now, "from": "agent"})
             kind, elapsed, reason = None, None, "subagent permission noted"
         else:
-            kind, elapsed, reason = decide(ev, d, s, now)
+            kind, elapsed, reason = decide(ev, d, s, now, session)
         f.seek(0)
         f.truncate()
         json.dump(s, f)
@@ -440,7 +584,8 @@ def hook():
         kind, reason = None, "silent: off"
     log(session, label, elapsed, reason)
     if kind:
-        subprocess.Popen([os.path.abspath(__file__), "_speak", kind, session, ev, repr(now), repr(s["deadline"])],
+        subprocess.Popen([os.path.abspath(__file__), "_alert", kind, session, ev, repr(now),
+                          repr(s["asked"]), s.get("app") or "", s.get("terminal") or ""],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
     if ev == "UserPromptSubmit":
@@ -530,9 +675,12 @@ def main(argv):
     elif cmd == "status":
         cfg, evs = config(), installed()
         print("claude-ping: " + ("off" if os.path.exists(OFF) else "on"))
-        print("sound:       " + sound()[1])
-        print("limits:      question over %ss, done over %ss" % (cfg["question_seconds"], cfg["done_seconds"]))
-        print("grace:       question %ss, done %ss" % (cfg["question_grace_seconds"], cfg["done_grace_seconds"]))
+        print("volume:      " + sound()[1])
+        print("only if:     your last prompt was over %ss ago (question), %ss (done)" % (cfg["question_seconds"], cfg["done_seconds"]))
+        print("mode:        %s" % cfg["mode"])
+        print("buddy:       %ss after a question, %ss after done%s" % (
+            cfg["buddy_question_after"], cfg["buddy_done_after"], "" if os.access(BUDDY, os.X_OK) else " (NOT INSTALLED)"))
+        print("sound:       %ss after a question, %ss after done" % (cfg["sound_question_after"], cfg["sound_done_after"]))
         on_head = headphones()
         print("quiet hours: %s to %s%s" % (cfg["quiet_from"], cfg["quiet_to"], "" if not quiet_hours() else
               " (now, but headphones are on: plays)" if on_head else " (now: stays silent)"))
@@ -543,8 +691,7 @@ def main(argv):
         print("output:      %s, plays at volume %s" % (
             "headphones" if on_head else "speakers",
             "-" if level is None else target_volume(level, on_head)))
-        print("app in front: %s%s" % (front_app() or "unknown",
-                                     " (stays silent)" if front_app() in (cfg["quiet_apps"] or []) else ""))
+        print("app in front: %s" % (front_app() or "unknown"))
         print("hooks:       %s" % (", ".join(evs) if len(evs) == len(HOOKS)
                                    else "INCOMPLETE (%s)" % (", ".join(evs) or "none")))
         try:
@@ -563,22 +710,42 @@ def main(argv):
             with speaker_lock() or open(os.devnull) as lock:
                 for kind in ("question", "done"):
                     print('playing %s: %s' % (kind, "ok" if say_loud(kind) else "FAILED"))
+    elif cmd == "buddy":
+        for kind in argv[1:2] if argv[1:2] in (["question"], ["done"]) else ("question", "done"):
+            print("%s buddy: click it, right-click it or move away" % kind, flush=True)
+            p = subprocess.Popen([BUDDY, "--kind", kind, "--assets", os.path.join(BASE, "frames"),
+                                  "--url", "claude://code/main-window"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            print("  -> " + p.stdout.read().decode().strip())
+            p.wait()
+    elif cmd == "mode":
+        if argv[1:2] and argv[1] in ("both", "buddy", "sound"):
+            own = read_json(CONFIG)
+            own["mode"] = argv[1]
+            os.makedirs(BASE, exist_ok=True)
+            with open(CONFIG + ".tmp", "w") as f:
+                json.dump(own, f, indent=2)
+            os.replace(CONFIG + ".tmp", CONFIG)
+        elif argv[1:]:
+            print("usage: claude-ping mode both | buddy | sound")
+            return 2
+        print("mode: " + config()["mode"])
     elif cmd == "install":
         edit_settings(True)
     elif cmd == "uninstall":
         edit_settings(False)
         print("To delete the files too:  rm -r ~/.claude-ping ~/.local/bin/claude-ping")
     else:
-        print("usage: claude-ping on | off | status | test | install | uninstall")
+        print("usage: claude-ping on | off | status | test | buddy | mode | install | uninstall")
         return 0 if cmd in ("-h", "--help", "help") else 2
     return 0
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["hook"] or sys.argv[1:2] == ["_speak"]:
+    if sys.argv[1:2] == ["hook"] or sys.argv[1:2] == ["_alert"]:
         try:
-            hook() if sys.argv[1] == "hook" else speak(
-                *sys.argv[2:5], float(sys.argv[5]), float(sys.argv[6]))
+            hook() if sys.argv[1] == "hook" else alert(
+                *sys.argv[2:5], float(sys.argv[5]), float(sys.argv[6]), *sys.argv[7:9])
         except BaseException as e:  # never fail a session
             log("-", "error", None, type(e).__name__)
         os._exit(0)

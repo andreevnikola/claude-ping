@@ -1,4 +1,4 @@
-import subprocess,json,os,time,shutil
+import subprocess,json,os,re,time,shutil
 from concurrent.futures import ThreadPoolExecutor
 R=os.path.dirname(os.path.dirname(os.path.abspath(__file__))); B=R+'/claude-ping'; T=os.environ.get('CLAUDE_PING_TEST_DIR') or __import__('tempfile').mkdtemp()
 ON='echo "output volume:50, input volume:71, alert volume:100, output muted:false"'
@@ -7,13 +7,16 @@ Q='I have a question'; D='Done'; cases=[]
 class C:
   def __init__(s,i):
     s.H=T+'/homes/%d'%i; os.makedirs(s.H); s.SP=s.H+'/spoken'; open(s.SP,'w').close()
-    json.dump({'question_seconds':1,'done_seconds':3,'question_grace_seconds':0,'done_grace_seconds':0},open(s.H+'/config.json','w'))
+    json.dump({'question_seconds':1,'done_seconds':3,'mode':'sound','sound_question_after':0,'sound_done_after':0},open(s.H+'/config.json','w'))
+    s.rec('local_A',100); s.host='local_A'
     s.say=s.H+'/say.sh'; open(s.say,'w').write('#!/bin/sh\necho "$1" >> "%s"\n'%s.SP); os.chmod(s.say,0o755)
+  def rec(s,name,focused,**k):
+    d=s.H+'/app/x/y'; os.makedirs(d,exist_ok=True); json.dump(dict(sessionId=name,lastFocusedAt=focused,**k),open(d+'/'+name+'.json','w'))
   def ev(s,e,sid='A',vol=ON,raw=None,**k):
-    env=dict(os.environ,CLAUDE_PING_HOME=s.H,CLAUDE_PING_SAY_CMD=s.say,CLAUDE_PING_VOLUME_CMD=vol,CLAUDE_PING_OUTPUT=getattr(s,'out','speakers'),CLAUDE_PING_NOW=getattr(s,'now','12:00'),CLAUDE_PING_FRONT_CMD=getattr(s,'front',FR%'com.apple.Safari'),**({'CLAUDE_PING_SET_VOLUME_CMD':s.setcmd} if hasattr(s,'setcmd') else {}))
+    env=dict(os.environ,CLAUDE_PING_HOME=s.H,CLAUDE_CODE_HOST_SESSION_ID=k.pop('host',s.host),CLAUDE_PING_APP_SESSIONS=s.H+'/app',CLAUDE_PING_BUDDY=T+'/buddy.py',CLAUDE_PING_SAY_CMD=s.say,CLAUDE_PING_VOLUME_CMD=vol,CLAUDE_PING_OUTPUT=getattr(s,'out','speakers'),CLAUDE_PING_NOW=getattr(s,'now','12:00'),CLAUDE_PING_FRONT_CMD=getattr(s,'front',FR%'com.apple.Safari'),**({'CLAUDE_PING_SET_VOLUME_CMD':s.setcmd} if hasattr(s,'setcmd') else {}))
     r=subprocess.run([B,'hook'],input=raw or json.dumps(dict(session_id=sid,hook_event_name=e,**k)),text=True,capture_output=True,env=env)
     assert (r.returncode,r.stdout,r.stderr)==(0,'',''),r
-  def P(s,sid='A',prompt='hi',wait=0): s.ev('UserPromptSubmit',sid,prompt=prompt); time.sleep(wait)
+  def P(s,sid='A',prompt='hi',wait=0,**k): s.ev('UserPromptSubmit',sid,prompt=prompt,**k); time.sleep(wait)
   def ask(s,**k): s.ev('PreToolUse',tool_name='AskUserQuestion',tool_input={},**k)
   def stop(s,m='All finished.',**k): s.ev('Stop',last_assistant_message=m,**k)
   def note(s,t='permission_prompt'): s.ev('Notification',notification_type=t)
@@ -59,7 +62,10 @@ def fake(c,v,setter=True):
   c.setcmd=c.H+'/set.sh'
   c.vol='echo "output volume:$(cat \'%s\'), output muted:false"'%vf
 def VS(c): c.stop(vol=c.vol)
-def after(c): time.sleep(1.5); open(c.SP,'a').write('after@'+open(c.vf).read().strip()+'\n')
+def after(c):
+  end=time.time()+10
+  while time.time()<end and (lambda l:l.count('alert starts')>len(re.findall(r'  (?:sound|alert)  +-',l)))(open(c.H+'/log').read()): time.sleep(.2)
+  open(c.SP,'a').write('after@'+open(c.vf).read().strip()+'\n')
 t('volume raised to 100 then restored',['Done@56','after@30'],lambda c:fake(c,30),L(3.3),VS,after)
 t('two at once, volume still restored',['Done@56','Done@56','after@30'],lambda c:fake(c,30),lambda c:c.P('A'),lambda c:c.P('B',wait=3.3),lambda c:c.stop(sid='A',vol=c.vol),lambda c:c.stop(sid='B',vol=c.vol),after)
 t('volume 0 not raised',['after@0'],lambda c:fake(c,0),L(3.3),VS,after)
@@ -72,7 +78,7 @@ t('front app unknown: speaks',[D],F('exit 1'),L(3.3),X)
 # grace: front app is read from a file so it can change while the sound is waiting
 def G(qg,dg):
   def f(c):
-    json.dump({'question_seconds':1,'done_seconds':3,'question_grace_seconds':qg,'done_grace_seconds':dg},open(c.H+'/config.json','w'))
+    json.dump({'question_seconds':1,'done_seconds':3,'mode':'sound','sound_question_after':qg,'sound_done_after':dg},open(c.H+'/config.json','w'))
     c.front='cat "%s/front"'%c.H; look('com.apple.Safari')(c)
   return f
 def look(a): return lambda c:open(c.H+'/front','w').write('"CFBundleIdentifier"="%s"'%a)
@@ -99,22 +105,75 @@ t('quiet hours question',[],E(now='03:00'),L(1.3),A)
 t('quiet hours + headphones plays',[D],E(now='03:00',out='headphones'),L(3.3),X)
 t('quiet hours + headphones + muted',[],E(now='03:00',out='headphones'),L(3.3),S('x',vol=ON.replace('false','true')))
 t('quiet hours start during grace',[],G(1,3),E(now='22:30'),L(3.3),X)
+# --- the buddy, played by a stand-in that notes when it is shown and leaves on command
+open(T+'/buddy.py','w').write("""#!/usr/bin/python3 -IS
+import os,sys,time,select
+H=os.environ['CLAUDE_PING_HOME']; a=sys.argv; k=a[a.index('--kind')+1]
+w=lambda s:open(H+'/spoken','a').write(s+'\\n')
+if os.path.exists(H+'/crash'): sys.exit(3)
+w('buddy '+k+((' '+a[-1]) if os.path.exists(H+'/args') else ''))
+while True:
+  if select.select([sys.stdin],[],[],.05)[0] and not os.read(0,9): w('poof'); print('closed'); break
+  if os.path.exists(H+'/react'): word=open(H+'/react').read(); os.unlink(H+'/react'); w(word); print(word); break
+"""); os.chmod(T+'/buddy.py',0o755)
+def BD(bq=1,bd=1,sq=4,sd=4,mode='both'):
+  def f(c):
+    json.dump({'question_seconds':1,'done_seconds':3,'mode':mode,'buddy_question_after':bq,'buddy_done_after':bd,'sound_question_after':sq,'sound_done_after':sd},open(c.H+'/config.json','w'))
+    c.front='cat "%s/front"'%c.H; look('com.apple.Safari')(c); c.buddy=True
+  return f
+def do(w): return lambda c:(open(c.H+'/react.t','w').write(w),os.replace(c.H+'/react.t',c.H+'/react'))
+def touch(n): return lambda c:open(c.H+'/'+n,'w').close()
+def REC(n,f): return lambda c:c.rec(n,f)
+OPEN=[look(CB)]
+t('buddy: question, then sound, then stays',['buddy question','mark',Q,'mark'],BD(),L(1.3),A,W(2.5),MARK,W(6),MARK)
+t('buddy: done after its delay',['mark','buddy done'],BD(bd=3,mode='buddy'),L(3.3),X,W(1.8),MARK,W(3))
+t('buddy: click cancels the sound',['buddy question','clicked'],BD(),L(1.3),A,W(2.3),do('clicked'),W(4))
+t('buddy: right-click cancels the sound',['buddy done','dismissed'],BD(),L(3.3),X,W(2.3),do('dismissed'),W(4))
+t('buddy: opening the session closes it',['buddy question','poof'],BD(),L(1.3),A,W(2.3),*OPEN,W(4))
+t('buddy: opened before it was due',[],BD(bq=3),L(1.3),A,W(1),*OPEN,W(1.5),look('com.apple.Safari'),W(4))
+t('Claude in front, other session: alerts',['buddy question',Q],BD(),REC('local_B',200),look(CB),L(1.3),A,W(6))
+t('Claude in front, this session: silent',[],BD(),REC('local_B',50),look(CB),L(1.3),A,W(6))
+t('other session, then switch to this one',['buddy question','poof'],BD(),REC('local_B',200),look(CB),L(1.3),A,W(2.3),REC('local_A',300),W(4))
+t('Claude in front, records unreadable: silent',[],BD(),lambda c:shutil.rmtree(c.H+'/app'),look(CB),L(1.3),A,W(6))
+t('buddy: answering closes it',['buddy question','poof'],BD(),L(1.3),A,W(2.3),lambda c:c.ev('PostToolUse',tool_name='AskUserQuestion'),W(4))
+t('buddy: new prompt closes it',['buddy done','poof'],BD(),L(3.3),X,W(2.3),L(4))
+t('buddy: off closes it',['buddy question','poof'],BD(),L(1.3),A,W(2.3),lambda c:c.off(),W(4))
+t('mode buddy: no sound',['buddy question'],BD(mode='buddy'),L(1.3),A,W(6))
+t('mode sound: no buddy',[Q],BD(mode='sound'),L(1.3),A,W(6))
+t('quiet hours: buddy only',['buddy question'],BD(),E(now='03:00'),L(1.3),A,W(6))
+t('muted: buddy only',['buddy question'],BD(),L(1.3),lambda c:c.ask(vol=ON.replace('false','true')),W(6))
+t('buddy crashes: sound still plays',[Q],BD(),touch('crash'),L(1.3),A,W(6))
+t('task under the limit: nothing',[],BD(),L(.2),A,W(5))
+t('one at a time, question before done',['buddy done','clicked','buddy question','clicked','buddy done','clicked'],BD(mode='buddy'),
+  lambda c:[c.rec('local_'+x,1) for x in 'BC'],*[(lambda x:lambda c:c.P(x,host='local_'+x))(x) for x in 'ABC'],W(3.3),
+  S('a',sid='A'),W(2.2),S('b',sid='B',host='local_B'),W(.5),S('c?',sid='C',host='local_C'),W(3),do('clicked'),W(2.5),do('clicked'),W(2.5),do('clicked'),W(1))
+t('link opens this session',['buddy question claude://code/continue?session=local_A'],BD(mode='buddy'),touch('args'),L(1.3),A,W(3))
+t('session id found without the variable',['buddy question claude://code/continue?session=local_Z'],BD(mode='buddy'),touch('args'),E(host=''),lambda c:c.rec('local_Z',1,cliSessionId='A'),L(1.3),A,W(3))
+TM='com.apple.Terminal'
+t('terminal session: click leads to the terminal',['buddy question '+TM],BD(mode='buddy'),touch('args'),E(host=''),look(TM),L(1.3),look(CB),A,W(3))
+t('terminal session: looking at the terminal',[],BD(),E(host=''),look(TM),L(1.3),A,W(6))
 def go(i):
   name,want,steps=cases[i]; c=C(i)
   try:
     for f in steps: f(c)
-    end=time.time()+10
+    if getattr(c,'buddy',0):
+      late=time.time()+8
+      while time.time()<late and len(open(c.SP).read().split('\n'))-1<len(want): time.sleep(.2)
+      time.sleep(.7)
+    end=time.time()+(0 if getattr(c,'buddy',0) else 10)
     while time.time()<end:
       time.sleep(.5)
       try: l=open(c.H+'/log').read()
       except OSError: break
-      if l.count('sound in ')<=l.count('  speech  '): break
-    else: raise Exception('sound never resolved')
-    time.sleep(.3); got=open(c.SP).read().split('\n')[:-1]
+      if l.count('alert starts')<=len(re.findall(r'  (?:sound|alert)  +-',l)): break
+    else:
+      if not getattr(c,'buddy',0): raise Exception('sound never resolved')
+    time.sleep(.3); got=open(c.SP).read().split('\n')[:-1]; c.off()
   except Exception as e: got=repr(e)
   return ('PASS' if got==want else 'FAIL'),name,got
 if os.path.isdir('homes'): shutil.rmtree('homes')
 t0=time.time()
-with ThreadPoolExecutor(9) as ex: R=list(ex.map(go,range(len(cases))))
+with ThreadPoolExecutor(12) as ex: R=list(ex.map(go,range(len(cases))))
 for r in R: print(*r)
+time.sleep(3); left=subprocess.run(['pgrep','-f',T+'/buddy.py'],capture_output=True,text=True).stdout.split(); print('leftover processes:',len(left))
 print(sum(r[0]=='PASS' for r in R),'/',len(R),'passed in %.0fs'%(time.time()-t0))
