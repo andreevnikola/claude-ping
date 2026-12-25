@@ -1,0 +1,585 @@
+#!/usr/bin/python3 -IS
+"""claude-ping: play a fixed sound when Claude Code needs you or finishes a long task.
+
+Commands: on | off | status | test | install | uninstall
+Internal: hook (called by Claude Code, JSON on stdin), _speak (detached speaker)
+
+The hook prints nothing and always exits 0. Conversation text is only inspected
+in memory (does the last message end with a question?) and is never stored or spoken.
+"""
+import ctypes
+import fcntl
+import hashlib
+import json
+import os
+import re
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+BASE = os.environ.get("CLAUDE_PING_HOME") or os.path.join(HOME, ".claude-ping")
+SETTINGS = os.environ.get("CLAUDE_PING_SETTINGS") or os.path.join(HOME, ".claude", "settings.json")
+STATE = os.path.join(BASE, "sessions")
+OFF = os.path.join(BASE, "off")
+CONFIG = os.path.join(BASE, "config.json")
+LOG = os.path.join(BASE, "log")
+
+PHRASES = {"question": "I have a question", "done": "Done"}
+DEFAULTS = {"question_seconds": 60, "done_seconds": 600,
+            # wait this long before speaking; looking at Claude meanwhile cancels the sound
+            "question_grace_seconds": 12, "done_grace_seconds": 25,
+            "voice": "Karen",
+            "quiet_apps": ["com.anthropic.claudefordesktop"],  # silent while one of these is in front
+            "sounds": {"question": "question.mp3", "done": "done.mp3"},  # in ~/.claude-ping
+            "quiet_from": "22:30", "quiet_to": "06:00",  # silent then, except through headphones
+            # volume while playing, in percentage points; one volume bar is 6.25
+            "speaker_boost": 26.25, "speaker_min": 30, "headphone_boost": 6.25}
+
+WRAP_UP = "mcp__ccd_turn__wrap_up"  # desktop app: the "next step" box, which can hold a question
+# Prompts that Claude Code or the app submits by itself. They start a turn, not the timer.
+MACHINE_PROMPT = re.compile(
+    r"\s*<(task-notification|side-sessions-event|ci-monitor-event|cross-session-message|teammate-message)\b")
+
+HOOK_COMMAND = ('[ -x "$HOME/.local/bin/claude-ping" ] && '
+                '"$HOME/.local/bin/claude-ping" hook >/dev/null 2>&1; exit 0')
+HOOKS = [  # (event, matcher)
+    ("UserPromptSubmit", None),
+    ("PreToolUse", "AskUserQuestion|" + WRAP_UP),
+    ("PostToolUse", "AskUserQuestion"),  # answered: cancels a waiting sound
+    ("PermissionRequest", "*"),
+    ("Notification", "permission_prompt|elicitation_dialog|elicitation_url_dialog"),
+    ("Stop", None),
+]
+
+
+# ---------- helpers ----------
+
+def config():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(CONFIG) as f:
+            cfg.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def log(session, event, elapsed, result):
+    try:
+        os.makedirs(BASE, exist_ok=True)
+        if os.path.exists(LOG) and os.path.getsize(LOG) > 200000:
+            os.replace(LOG, LOG + ".1")
+        with open(LOG, "a") as f:
+            f.write("%s  %-8s  %-28s  %7s  %s\n" % (
+                time.strftime("%Y-%m-%d %H:%M:%S"), session[:8], event,
+                "-" if elapsed is None else "%ds" % elapsed, result))
+    except OSError:
+        pass
+
+
+def sound():
+    """(audible, description). Anything unclear counts as not audible."""
+    cmd = os.environ.get("CLAUDE_PING_VOLUME_CMD")
+    argv = ["/bin/sh", "-c", cmd] if cmd else ["/usr/bin/osascript", "-e", "get volume settings"]
+    try:
+        out = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=5).stdout.decode()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return False, "cannot be determined"
+    vol = re.search(r"output volume:(\d+)", out)
+    muted = re.search(r"output muted:(true|false)", out)
+    if not vol or not muted:
+        return False, "cannot be determined"
+    if muted.group(1) == "true":
+        return False, "muted"
+    if int(vol.group(1)) == 0:
+        return False, "volume is 0"
+    return True, "not muted, volume %s" % vol.group(1)
+
+
+def front_app():
+    """Bundle id of the app in front, or "" if unknown (then claude-ping speaks)."""
+    cmd = os.environ.get("CLAUDE_PING_FRONT_CMD") or \
+        '/usr/bin/lsappinfo info -only bundleid "$(/usr/bin/lsappinfo front)"'
+    try:
+        out = subprocess.run(["/bin/sh", "-c", cmd], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=5).stdout.decode()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return ""
+    m = re.search(r'=\s*"([^"]+)"', out)
+    return m.group(1) if m else ""
+
+
+def headphones():
+    """True if sound currently goes to Bluetooth or plugged-in headphones."""
+    fake = os.environ.get("CLAUDE_PING_OUTPUT")
+    if fake:
+        return fake == "headphones"
+    try:
+        return output_device()[1]
+    except Exception:
+        return False
+
+
+def output_device():
+    """(device id, is headphones) of the current output, from CoreAudio."""
+    audio = ctypes.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+
+    def get(obj, selector, scope):
+        address = (ctypes.c_uint32 * 3)(*[struct.unpack(">I", x)[0] for x in (selector, scope)], 0)
+        value, size = ctypes.c_uint32(0), ctypes.c_uint32(4)
+        failed = audio.AudioObjectGetPropertyData(
+            ctypes.c_uint32(obj), address, 0, None, ctypes.byref(size), ctypes.byref(value))
+        return 0 if failed else value.value
+
+    device = get(1, b"dOut", b"glob")
+    transport = struct.pack(">I", get(device, b"tran", b"glob"))
+    source = struct.pack(">I", get(device, b"ssrc", b"outp"))
+    return device, transport in (b"blue", b"blea") or source == b"hdpn"
+
+
+def device_id():
+    if os.environ.get("CLAUDE_PING_OUTPUT"):
+        return 0
+    try:
+        return output_device()[0]
+    except Exception:
+        return None
+
+
+def quiet_hours():
+    def minutes(text):
+        h, m = text.split(":")
+        return int(h) * 60 + int(m)
+    cfg = config()
+    try:
+        start, end = minutes(cfg["quiet_from"]), minutes(cfg["quiet_to"])
+    except (AttributeError, TypeError, ValueError):  # null switches quiet hours off
+        return False
+    now = minutes(os.environ.get("CLAUDE_PING_NOW") or time.strftime("%H:%M"))
+    return start <= now < end if start <= end else now >= start or now < end
+
+
+def target_volume(before, on_headphones):
+    cfg = config()
+    if on_headphones:
+        level = before + cfg["headphone_boost"]
+    else:
+        level = max(before + cfg["speaker_boost"], cfg["speaker_min"])
+    return max(before, min(100, int(level + 0.5)))
+
+
+def current_volume():
+    m = re.search(r"volume (\d+)$", sound()[1])
+    return int(m.group(1)) if m else None
+
+
+def set_volume(level):
+    cmd = os.environ.get("CLAUDE_PING_SET_VOLUME_CMD")
+    if cmd:
+        argv = [cmd, str(level)]
+    elif os.environ.get("CLAUDE_PING_VOLUME_CMD"):
+        return  # simulated sound: never touch the real volume
+    else:
+        argv = ["/usr/bin/osascript", "-e", "set volume output volume %d" % level]
+    try:
+        subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def say_loud(kind):
+    """Raise the volume, play, put it back. Call with the speaker lock held."""
+    before, device = current_volume(), device_id()
+    if before is None:
+        return False
+    target = target_volume(before, headphones())
+    if target == before:
+        return say(kind)
+
+    def stop(*_):
+        raise SystemExit(1)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stop)
+    raised = target
+    try:
+        set_volume(target)
+        raised = current_volume()  # some devices round to their own steps
+        return say(kind)
+    finally:
+        # leave it alone if you changed the volume or the output device meanwhile
+        if current_volume() == raised and device_id() == device:
+            set_volume(before)
+
+
+def speaker_lock():
+    """One speaker at a time, across all sessions. None if it stays busy."""
+    os.makedirs(BASE, exist_ok=True)
+    lock = open(os.path.join(BASE, "speak.lock"), "w")
+    deadline = time.time() + 20
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return lock
+        except OSError:
+            if time.time() > deadline:
+                return None
+            time.sleep(0.2)
+
+
+def say(kind):
+    """Play the sound file. If it is missing or broken, speak the phrase instead."""
+    cmd, cfg, text = os.environ.get("CLAUDE_PING_SAY_CMD"), config(), PHRASES[kind]
+    if cmd:
+        tries = [[cmd, text]]
+    else:
+        path = os.path.join(BASE, str((cfg.get("sounds") or {}).get(kind) or ""))
+        tries = [["/usr/bin/afplay", path]] if os.path.isfile(path) else []
+        if cfg.get("voice"):
+            tries.append(["/usr/bin/say", "-v", cfg["voice"], text])
+        tries.append(["/usr/bin/say", text])
+    for argv in tries:
+        try:
+            if subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=15).returncode == 0:
+                return True
+        except subprocess.TimeoutExpired:
+            return False
+        except OSError:
+            pass
+    return False
+
+
+def in_quiet_app():
+    return front_app() in (config().get("quiet_apps") or [])
+
+
+def overtaken(kind, session, origin, since):
+    """Did something happen since the event that makes the sound pointless?"""
+    try:
+        with open(os.path.join(STATE, session + ".json")) as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            s = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if s.get("human", 0) > since:
+        return "you already responded"
+    if kind == "done" and s.get("turn", 0) > since:
+        return "Claude is working again"
+    if origin != "Stop" and s.get("stop", 0) > since:
+        return "question is over"
+    return None
+
+
+def speak(kind, session, origin, since, deadline):
+    """Runs detached, so the hook itself never waits for the grace period or speech."""
+    while True:
+        reason = overtaken(kind, session, origin, since)
+        if not reason and in_quiet_app():
+            reason = "you looked at Claude"
+        if reason:
+            return log(session, "speech", None, "silent: " + reason)
+        left = deadline - time.time()
+        if left <= 0:
+            break
+        time.sleep(min(1, left))
+    if left < -60:  # the Mac slept through it
+        return log(session, "speech", None, "silent: too late")
+    lock = speaker_lock()
+    if not lock:
+        return log(session, "speech", None, "silent: speaker busy")
+    with lock:
+        if os.path.exists(OFF):
+            return log(session, "speech", None, "silent: off")
+        if quiet_hours() and not headphones():
+            return log(session, "speech", None, "silent: quiet hours, no headphones")
+        audible, why = sound()
+        if not audible:
+            return log(session, "speech", None, "silent: sound " + why)
+        ok = say_loud(kind)
+        log(session, "speech", None, ("played: " + kind) if ok else "playing failed")
+
+
+def ends_with_question(text):
+    lines = [l.strip() for l in (text or "").strip().splitlines() if l.strip()]
+    # "Which one?" followed by a list of options is still a question.
+    while len(lines) > 1 and re.match(r"([-*+]|\(?\w{1,2}[.)])\s+", lines[-1]) \
+            and not lines[-1].rstrip("*_`\"')]”’» ").endswith("?"):
+        lines.pop()
+    if not lines:
+        return False
+    last = re.sub(r"\s*\([^()]*\)[*_.\s]*$", "", lines[-1]) or lines[-1]  # "(yes/no)"
+    return any(l.rstrip("*_`\"')]”’» ").endswith(("?", "？", "؟")) for l in (last, lines[-1]))
+
+
+# ---------- hook ----------
+
+def pick_request(requests, now):
+    """The permission notification arrives about 6 s after the request. Find that request."""
+    fresh = [r for r in requests if not r.get("used") and now - r["t"] < 120]
+    window = [r for r in fresh if 4 <= now - r["t"] <= 9]
+    main = [r for r in window if r["from"] == "main"]
+    return (main or window or fresh[-1:] or [None])[0]
+
+
+def decide(ev, d, s, now):
+    """Update session state s. Return (kind or None, elapsed, reason)."""
+    cfg = config()
+
+    if ev == "UserPromptSubmit":
+        machine = bool(MACHINE_PROMPT.match(d.get("prompt") or ""))
+        s.update(spoke=None, box_question=False, last_hash=None)
+        s["turn"] = now
+        if machine:
+            return None, None, "automatic prompt, timer kept"
+        s.update(prompt=now, requests=[], question_at=0, human=now)
+        return None, None, "timer started"
+
+    prompt = s.get("prompt")
+    requests = s.setdefault("requests", [])
+    asked_at = now
+
+    if ev == "PostToolUse":
+        s.update(human=now, question_at=0)
+        return None, None, "question answered"
+
+    if ev == "PreToolUse":
+        if d.get("tool_name") == WRAP_UP:
+            s["box_question"] = bool((d.get("tool_input") or {}).get("ask"))
+            return None, None, "app question box: %s" % ("yes" if s["box_question"] else "no")
+        requests.append({"t": now, "from": "ask"})
+        kind = "question"
+
+    elif ev == "PermissionRequest":
+        if d.get("tool_name") != "AskUserQuestion":  # already handled by PreToolUse
+            requests.append({"t": now, "from": "main"})
+            del requests[:-50]
+        return None, None, "permission requested, waiting for notification"
+
+    elif ev == "Notification":
+        if d.get("notification_type") == "permission_prompt":
+            req = pick_request(requests, now)
+            if req:
+                req["used"] = True
+                if req["from"] == "ask":
+                    return None, None, "silent: same question already handled"
+                if req["from"] == "agent":
+                    return None, None, "silent: subagent"
+                asked_at = req["t"]
+        kind = "question"
+
+    elif ev == "Stop":
+        s["stop"] = now
+        message = d.get("last_assistant_message") or ""
+        digest = hashlib.sha256(message.encode("utf-8", "replace")).hexdigest()
+        box, s["box_question"] = s.get("box_question"), False
+        if s.get("last_hash") == digest or (d.get("stop_hook_active") and s.get("spoke")):
+            return None, None, "silent: turn end already handled"
+        s["last_hash"] = digest
+        kind = "question" if box or ends_with_question(message) else "done"
+        if kind == "done" and any(
+                t.get("type") in ("subagent", "workflow") and t.get("status") in ("running", "pending")
+                for t in d.get("background_tasks") or [] if isinstance(t, dict)):
+            return None, None, "silent: paused, subagents still working"
+    else:
+        return None, None, "ignored"
+
+    if not prompt:
+        return None, None, "silent: no timer yet for this session"
+    elapsed = asked_at - prompt
+    limit = cfg[kind + "_seconds"]
+    if elapsed <= limit:
+        return None, elapsed, "silent: %s under %ss" % (kind, limit)
+    if kind == "question" and now - s.get("question_at", 0) < 5:
+        return None, elapsed, "silent: question just spoken"
+    if kind == "question":
+        s["question_at"] = now
+    if ev == "Stop":
+        s["spoke"] = kind
+    grace = cfg[kind + "_grace_seconds"]
+    s["deadline"] = max(asked_at + grace, now)
+    return kind, elapsed, "%s, sound in %ds unless you look" % (kind, round(s["deadline"] - now))
+
+
+def hook():
+    now = time.time()
+    d = json.load(sys.stdin)
+    ev = d.get("hook_event_name") or ""
+    session = re.sub(r"[^A-Za-z0-9_-]", "", str(d.get("session_id") or ""))[:80]
+    if not session:
+        return
+    label = ev + (":" + (d.get("tool_name") or d.get("notification_type") or "")
+                  if ev in ("PreToolUse", "PostToolUse", "PermissionRequest", "Notification") else "")
+    label = label.replace(WRAP_UP, "wrap_up")
+    agent = bool(d.get("agent_id"))
+    if agent and ev != "PermissionRequest":
+        return log(session, label, None, "silent: subagent")
+
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    path = os.path.join(STATE, session + ".json")
+    with open(path, "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(0)
+        try:
+            s = json.load(f)
+        except ValueError:
+            s = {}
+        if agent:
+            s.setdefault("requests", []).append({"t": now, "from": "agent"})
+            kind, elapsed, reason = None, None, "subagent permission noted"
+        else:
+            kind, elapsed, reason = decide(ev, d, s, now)
+        f.seek(0)
+        f.truncate()
+        json.dump(s, f)
+    if kind and os.path.exists(OFF):
+        kind, reason = None, "silent: off"
+    log(session, label, elapsed, reason)
+    if kind:
+        subprocess.Popen([os.path.abspath(__file__), "_speak", kind, session, ev, repr(now), repr(s["deadline"])],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    if ev == "UserPromptSubmit":
+        for name in os.listdir(STATE):  # forget sessions idle for 30 days
+            p = os.path.join(STATE, name)
+            if now - os.path.getmtime(p) > 30 * 86400:
+                os.unlink(p)
+
+
+# ---------- settings ----------
+
+def is_ours(h):
+    return "/claude-ping" in str(h.get("command", "")) and " hook" in str(h.get("command", ""))
+
+
+def strip_ours(hooks):
+    for ev in list(hooks):
+        groups = []
+        for g in hooks[ev]:
+            rest = [h for h in g.get("hooks", []) if not is_ours(h)]
+            if len(rest) == len(g.get("hooks", [])):
+                groups.append(g)
+            elif rest:
+                groups.append(dict(g, hooks=rest))
+        if groups or not hooks[ev]:
+            hooks[ev] = groups
+        else:
+            del hooks[ev]
+
+
+def installed():
+    try:
+        with open(SETTINGS) as f:
+            hooks = json.load(f).get("hooks", {})
+    except (OSError, ValueError):
+        return []
+    return [ev for ev, _ in HOOKS
+            if any(is_ours(h) for g in hooks.get(ev, []) for h in g.get("hooks", []))]
+
+
+def edit_settings(add):
+    path = os.path.realpath(SETTINGS)
+    raw = "{}"
+    if os.path.exists(path):
+        with open(path) as f:
+            raw = f.read()
+    data = json.loads(raw)  # invalid JSON stops here, before anything is written
+    hooks = data.setdefault("hooks", {})
+    strip_ours(hooks)
+    if add:
+        for ev, matcher in HOOKS:
+            group = {"matcher": matcher} if matcher else {}
+            group["hooks"] = [{"type": "command", "command": HOOK_COMMAND,
+                               "async": True, "timeout": 30}]
+            hooks.setdefault(ev, []).append(group)
+    if not hooks:
+        del data["hooks"]
+    if data == json.loads(raw):
+        return print("Settings already up to date: " + path)
+    if os.path.exists(path):
+        backup = "%s.claude-ping-%s.bak" % (path, time.strftime("%Y%m%d-%H%M%S"))
+        with open(backup, "w") as f:
+            f.write(raw)
+        os.chmod(backup, 0o600)
+        print("Backup: " + backup)
+    tmp = path + ".claude-ping.tmp"
+    with open(tmp, "w") as f:
+        f.write(json.dumps(data, indent=2, ensure_ascii=False) + ("\n" if raw.endswith("\n") else ""))
+    if os.path.exists(path):
+        os.chmod(tmp, os.stat(path).st_mode & 0o777)
+    os.replace(tmp, path)
+    print(("Hooks added to " if add else "Hooks removed from ") + path)
+
+
+# ---------- commands ----------
+
+def main(argv):
+    cmd = argv[0] if argv else "status"
+    if cmd == "on":
+        if os.path.exists(OFF):
+            os.unlink(OFF)
+        print("claude-ping is on")
+    elif cmd == "off":
+        os.makedirs(BASE, exist_ok=True)
+        open(OFF, "w").close()
+        print("claude-ping is off (hooks stay installed)")
+    elif cmd == "status":
+        cfg, evs = config(), installed()
+        print("claude-ping: " + ("off" if os.path.exists(OFF) else "on"))
+        print("sound:       " + sound()[1])
+        print("limits:      question over %ss, done over %ss" % (cfg["question_seconds"], cfg["done_seconds"]))
+        print("grace:       question %ss, done %ss" % (cfg["question_grace_seconds"], cfg["done_grace_seconds"]))
+        on_head = headphones()
+        print("quiet hours: %s to %s%s" % (cfg["quiet_from"], cfg["quiet_to"], "" if not quiet_hours() else
+              " (now, but headphones are on: plays)" if on_head else " (now: stays silent)"))
+        for kind in ("question", "done"):
+            path = os.path.join(BASE, str((cfg["sounds"] or {}).get(kind)))
+            print("%-12s %s" % (kind + ":", path if os.path.isfile(path) else "file missing, speaks instead"))
+        level = current_volume()
+        print("output:      %s, plays at volume %s" % (
+            "headphones" if on_head else "speakers",
+            "-" if level is None else target_volume(level, on_head)))
+        print("app in front: %s%s" % (front_app() or "unknown",
+                                     " (stays silent)" if front_app() in (cfg["quiet_apps"] or []) else ""))
+        print("hooks:       %s" % (", ".join(evs) if len(evs) == len(HOOKS)
+                                   else "INCOMPLETE (%s)" % (", ".join(evs) or "none")))
+        try:
+            with open(LOG) as f:
+                print("recent (%s):\n  %s" % (LOG, "  ".join(f.readlines()[-8:])), end="")
+        except OSError:
+            print("recent:      no events yet")
+    elif cmd == "test":
+        audible, why = sound()
+        print("mute check: " + why + (" -> can play" if audible else " -> stays silent"))
+        if os.path.exists(OFF):
+            print("claude-ping is off, so nothing is played")
+        elif audible:
+            if quiet_hours() and not headphones():
+                print("quiet hours now: real alerts stay silent, this test plays anyway")
+            with speaker_lock() or open(os.devnull) as lock:
+                for kind in ("question", "done"):
+                    print('playing %s: %s' % (kind, "ok" if say_loud(kind) else "FAILED"))
+    elif cmd == "install":
+        edit_settings(True)
+    elif cmd == "uninstall":
+        edit_settings(False)
+        print("To delete the files too:  rm -r ~/.claude-ping ~/.local/bin/claude-ping")
+    else:
+        print("usage: claude-ping on | off | status | test | install | uninstall")
+        return 0 if cmd in ("-h", "--help", "help") else 2
+    return 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["hook"] or sys.argv[1:2] == ["_speak"]:
+        try:
+            hook() if sys.argv[1] == "hook" else speak(
+                *sys.argv[2:5], float(sys.argv[5]), float(sys.argv[6]))
+        except BaseException as e:  # never fail a session
+            log("-", "error", None, type(e).__name__)
+        os._exit(0)
+    sys.exit(main(sys.argv[1:]))
