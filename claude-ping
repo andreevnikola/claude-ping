@@ -653,6 +653,7 @@ def edit_settings(add):
             f.write(raw)
         os.chmod(backup, 0o600)
         print("Backup: " + backup)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".claude-ping.tmp"
     with open(tmp, "w") as f:
         f.write(json.dumps(data, indent=2, ensure_ascii=False) + ("\n" if raw.endswith("\n") else ""))
