@@ -546,6 +546,8 @@ def decide(ev, d, s, now, session):
     if ev == "Stop":
         s["spoke"] = kind
     s["alert"], s["asked"] = now, asked_at
+    if "app" not in s:  # the prompt was sent before this version was installed
+        s["app"] = app_session(session)
     return kind, elapsed, "%s, alert starts" % kind
 
 

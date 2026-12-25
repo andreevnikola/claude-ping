@@ -152,6 +152,9 @@ t('session id found without the variable',['buddy question claude://code/continu
 TM='com.apple.Terminal'
 t('terminal session: click leads to the terminal',['buddy question '+TM],BD(mode='buddy'),touch('args'),E(host=''),look(TM),L(1.3),look(CB),A,W(3))
 t('terminal session: looking at the terminal',[],BD(),E(host=''),look(TM),L(1.3),A,W(6))
+def forget(c):
+  p=c.H+'/sessions/A.json'; d=json.load(open(p)); d.pop('app',None); d.pop('terminal',None); json.dump(d,open(p,'w'))
+t('prompt from an older version, looking at it: silent',[],BD(),look(CB),L(1.3),forget,A,W(6))
 def go(i):
   name,want,steps=cases[i]; c=C(i)
   try:
