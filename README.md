@@ -39,6 +39,11 @@ You give [Claude Code](https://code.claude.com/docs) a big task. You switch to s
   <img src="docs/question.gif" width="640" alt="The buddy appears next to the cursor, shrinks as the cursor leaves, springs back, and poofs" />
 </p>
 
+<p align="center">
+  <a href="docs/claude-ping-ad.mp4"><img src="docs/ad.png" width="320" alt="Watch the 20-second ad" /></a><br/>
+  <sub>▶ <a href="docs/claude-ping-ad.mp4">Watch the 20-second ad</a> (with sound)</sub>
+</p>
+
 ## Before / After
 
 | 😴 Without | 🐣 With claude-ping |
