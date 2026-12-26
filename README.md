@@ -93,10 +93,10 @@ git clone https://github.com/andreevnikola/claude-ping.git ~/claude-ping
 ~/claude-ping/install.sh
 ```
 
-Say hello:
+Say hello (with sound, unless your Mac is muted):
 
 ```bash
-claude-ping buddy
+claude-ping demo
 ```
 
 That's it. It works in every Claude Code session on your Mac, in the Claude desktop app and in the terminal. Sessions that are already open join in after your next prompt.
@@ -143,7 +143,8 @@ The sound plays a little louder than your current volume, then puts it back. If 
 
 | Command | What it does |
 |---|---|
-| `claude-ping buddy` | Meet both buddies |
+| `claude-ping demo` | Meet both buddies, with their sounds |
+| `claude-ping buddy` | The same, without sound |
 | `claude-ping test` | Play both sounds |
 | `claude-ping status` | Settings and recent events, including why it stayed quiet |
 | `claude-ping mode buddy` | Buddy only, no sound |

@@ -21,7 +21,7 @@ mv "$HOME/.local/bin/claude-ping.new" "$HOME/.local/bin/claude-ping"
 "$HOME/.local/bin/claude-ping" install
 
 echo
-echo "Installed. Meet your buddy:  claude-ping buddy"
+echo "Installed. Meet your buddy:  claude-ping demo"
 case ":$PATH:" in
   *":$HOME/.local/bin:"*) ;;
   *) echo "First add claude-ping to your PATH, then open a new terminal:"

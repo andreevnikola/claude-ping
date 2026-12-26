@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -IS
 """claude-ping: a buddy and a sound for when Claude Code needs you or finishes a long task.
 
-Commands: on | off | status | test | buddy | mode | install | uninstall
+Commands: on | off | status | demo | test | buddy | mode | install | uninstall
 Internal: hook (called by Claude Code, JSON on stdin), _alert (detached, one per event)
 
 The hook prints nothing and always exits 0. Conversation text is only inspected
@@ -735,14 +735,22 @@ def main(argv):
             with speaker_lock() or open(os.devnull) as lock:
                 for kind in ("question", "done"):
                     print('playing %s: %s' % (kind, "ok" if say_loud(kind) else "FAILED"))
-    elif cmd == "buddy":
+    elif cmd in ("buddy", "demo"):
+        audible, why = sound() if cmd == "demo" else (False, "")
+        if cmd == "demo" and not audible:
+            print("no sound: " + why)
         for kind in argv[1:2] if argv[1:2] in (["question"], ["done"]) else ("question", "done"):
             print("%s buddy: click it, right-click it or move away" % kind, flush=True)
             p = subprocess.Popen([BUDDY, "--kind", kind, "--assets", os.path.join(BASE, "frames"),
                                   "--url", "claude://code/main-window"],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-            word = p.stdout.read().decode().split()[-1:]
-            print("  -> " + ("another buddy is on screen, react to that one first" if word == ["busy"] else "".join(word)))
+            word = p.stdout.readline().decode().strip()
+            if word == "shown":
+                if audible:  # asked for by hand, so quiet hours do not apply
+                    with speaker_lock() or open(os.devnull):
+                        print("  sound: " + ("played" if say_loud(kind) else "FAILED"), flush=True)
+                word = p.stdout.readline().decode().strip()
+            print("  -> " + ("another buddy is on screen, react to that one first" if word == "busy" else word or "FAILED"))
             p.wait()
     elif cmd == "mode":
         if argv[1:2] and argv[1] in ("both", "buddy", "sound"):
@@ -762,7 +770,7 @@ def main(argv):
         edit_settings(False)
         print("To delete the files too:  rm -r ~/.claude-ping ~/.local/bin/claude-ping")
     else:
-        print("usage: claude-ping on | off | status | test | buddy | mode | install | uninstall")
+        print("usage: claude-ping on | off | status | demo | test | buddy | mode | install | uninstall")
         return 0 if cmd in ("-h", "--help", "help") else 2
     return 0
 

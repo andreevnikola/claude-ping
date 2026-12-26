@@ -84,7 +84,19 @@ def two_sessions():
     a.put(900)
     time.sleep(2.5); check("nothing left behind", running(home) == 0)
 
-jobs = [threading.Thread(target=f) for f in (app, audio_ignored, audio_reacted, two_sessions)]
+def demo():
+    for label, volume, want in (("demo", "output volume:50, output muted:false", True), ("demo while muted", "output volume:50, output muted:true", False)):
+        a = Place(); home = a.dir + "/h"; os.makedirs(home)
+        os.symlink(EXE, home + "/claude-buddy"); os.symlink(ART, home + "/frames")
+        with wave.open(home + "/s.wav", "wb") as w: w.setnchannels(1); w.setsampwidth(2); w.setframerate(48000); w.writeframes(bytes(96000))
+        json.dump({"sounds": {"question": "s.wav", "done": "s.wav"}, "voice": None}, open(home + "/config.json", "w"))
+        p = subprocess.Popen([ROOT + "/claude-ping", "demo", "question"], stdout=subprocess.PIPE, text=True, env=dict(
+            a.env, CLAUDE_PING_HOME=home, CLAUDE_PING_NOW="03:00", CLAUDE_PING_OUTPUT="speakers", CLAUDE_PING_VOLUME_CMD='echo "%s"' % volume))
+        time.sleep(4); a.put(900); out = p.communicate(timeout=8)[0]
+        check(label + ": buddy" + (" with sound, also in quiet hours" if want else " only, and says why"),
+              "-> away" in out and ("sound: played" in out) == want and ("no sound: muted" in out) != want, repr(out))
+
+jobs = [threading.Thread(target=f) for f in (app, audio_ignored, audio_reacted, two_sessions, demo)]
 for j in jobs: j.start()
 for j in jobs: j.join()
 print("all passed" if not failed else "%d FAILED" % failed); sys.exit(bool(failed))
