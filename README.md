@@ -40,8 +40,8 @@ You give [Claude Code](https://code.claude.com/docs) a big task. You switch to s
 </p>
 
 <p align="center">
-  <a href="docs/claude-ping-ad.mp4"><img src="docs/ad.png" width="320" alt="Watch the 20-second ad" /></a><br/>
-  <sub>▶ <a href="docs/claude-ping-ad.mp4">Watch the 20-second ad</a> (with sound)</sub>
+  <a href="docs/claude-ping-wide.mp4"><img src="docs/video.png" width="640" alt="Watch the claude-ping film: an ashamed buddy waits next to the cursor on top of an unfinished essay" /></a><br/>
+  <sub>▶ <a href="docs/claude-ping-wide.mp4">Watch the film</a> (1:38, sound on) · <a href="docs/claude-ping-vertical.mp4">vertical version</a> · <a href="docs/claude-ping-ad.mp4">20-second ad</a></sub>
 </p>
 
 ## Before / After
