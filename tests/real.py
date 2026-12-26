@@ -40,6 +40,23 @@ def app():
     time.sleep(6); check("still there without any interaction", p.poll() is None)
     p.stdin.close(); p.wait(5)
 
+def hover():
+    """The question buddy sits up and left of the cursor: 10 px away, 74 x 130."""
+    a = Place(); trace = a.dir + "/trace"; a.env["CLAUDE_BUDDY_TRACE"] = trace; p = a.start(); p.stdout.readline()
+    def rows(t0, t1): return [r for r in (tuple(map(float, l.split())) for l in open(trace) if l.count(" ") == 3 and l.endswith("\n")) if t0 <= r[0] <= t1]
+    def pace(R): return (R[-1][3] - R[0][3]) / (R[-1][0] - R[0][0])
+    def put(x, y):
+        with open(a.cur + ".t", "w") as f: f.write("%f %f" % (x, y))
+        os.replace(a.cur + ".t", a.cur)
+    time.sleep(6); calm = rows(time.time() - 1, time.time()); check("calm before hovering", abs(calm[-1][2] - 1) < .003 and abs(pace(calm) - 1) < .1, "pace %.2f" % pace(calm))
+    t = time.time(); put(453, 475); time.sleep(2.5); R = rows(t, time.time()); end = rows(time.time() - 1, time.time())
+    check("hover: hops, then stays a bit bigger", max(r[2] for r in R) > 1.15 and abs(end[-1][2] - 1.12) < .01, "top %.3f, rests at %.3f" % (max(r[2] for r in R), end[-1][2]))
+    check("hover: the animation runs faster", 2 < pace(end) < 2.4, "pace %.2f" % pace(end))
+    first = next((r[0] for r in R if r[2] > 1.01), t + 9); check("hover: reacts at once", first - t < .2, "%.0f ms" % ((first - t) * 1000))
+    put(500, 400); time.sleep(2.5); end = rows(time.time() - 1, time.time())
+    check("calms down again", abs(end[-1][2] - 1) < .005 and abs(pace(end) - 1) < .1, "scale %.3f, pace %.2f" % (end[-1][2], pace(end)))
+    p.stdin.close(); check("and leaves normally", words(p) == ["closed"])
+
 def session(name, place, home, react=None):
     """A question in a real hook run: buddy after 2 s, sound after 6 s."""
     os.makedirs(home + "/sessions", exist_ok=True)
@@ -96,7 +113,7 @@ def demo():
         check(label + ": buddy" + (" with sound, also in quiet hours" if want else " only, and says why"),
               "-> away" in out and ("sound: played" in out) == want and ("no sound: muted" in out) != want, repr(out))
 
-jobs = [threading.Thread(target=f) for f in (app, audio_ignored, audio_reacted, two_sessions, demo)]
+jobs = [threading.Thread(target=f) for f in (app, hover, audio_ignored, audio_reacted, two_sessions, demo)]
 for j in jobs: j.start()
 for j in jobs: j.join()
 print("all passed" if not failed else "%d FAILED" % failed); sys.exit(bool(failed))

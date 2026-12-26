@@ -64,6 +64,7 @@ You give [Claude Code](https://code.claude.com/docs) a big task. You switch to s
 
 They're fun to play with, too:
 
+- ✨ **Hover:** it hops, grows a little and gets excited
 - 🖱️ **Left-click:** opens Claude on that exact session
 - 👋 **Right-click:** go away, please
 - 🪀 **Move your cursor away:** it shrinks on a spring. Move fast and it wobbles more

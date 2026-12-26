@@ -19,6 +19,9 @@ struct Tuning {
     static let velocityKick: CGFloat = 0.012
     static let velocitySmoothing: CGFloat = 0.035  // seconds; evens out the jitter of a real mouse
     static let cursorGap: CGFloat = 10
+    static let hoverScale: CGFloat = 1.12
+    static let hoverHop: CGFloat = 2.8      // push when the cursor arrives, so it hops instead of just growing
+    static let hoverSpeed: Double = 2.2     // how much faster the animation runs while excited
 }
 
 struct Spring {
@@ -32,9 +35,16 @@ struct Spring {
         return 1 - (1 - Tuning.smallest) * t
     }
 
+    static func goal(distance d: CGFloat, limit: CGFloat, hovered: Bool) -> CGFloat {
+        hovered ? Tuning.hoverScale : target(distance: d, limit: limit)
+    }
+
+    /// The cursor has just arrived. Skipped while it is still big from the last time, so it cannot be pumped up.
+    mutating func hop() { if scale < 1.04 { velocity = max(velocity, Tuning.hoverHop) } }
+
     /// `away` is how fast the cursor moves away from the buddy, in points per second.
-    mutating func step(distance d: CGFloat, limit: CGFloat, away raw: CGFloat, dt: CGFloat) {
-        let goal = Spring.target(distance: d, limit: limit)
+    mutating func step(distance d: CGFloat, limit: CGFloat, away raw: CGFloat, dt: CGFloat, hovered: Bool = false) {
+        let goal = Spring.goal(distance: d, limit: limit, hovered: hovered)
         away += (max(-4000, min(4000, raw)) - away) * (1 - exp(-dt / Tuning.velocitySmoothing))
         // Nothing inside the calm zone, then fading in, so crossing its edge does not jerk.
         let grip = max(0, min(1, (d - Tuning.calmZone) / Tuning.calmZone))
@@ -146,6 +156,33 @@ func onlyBuddy(_ path: String?) -> Bool {
     return fd < 0 || flock(fd, LOCK_EX | LOCK_NB) == 0
 }
 
+/// The pointing hand. macOS only lets the app in front change the cursor, and coming to the front would
+/// take the keyboard away from you, so this asks the window server for permission. That call is not public;
+/// if it ever disappears, the cursor simply stays an arrow.
+final class Hand {
+    private var shown = false
+    private lazy var allowed: Bool = {
+        typealias Connection = @convention(c) () -> Int32
+        typealias SetProperty = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> Int32
+        let everywhere = UnsafeMutableRawPointer(bitPattern: -2)  // RTLD_DEFAULT
+        guard let a = dlsym(everywhere, "_CGSDefaultConnection"), let b = dlsym(everywhere, "CGSSetConnectionProperty") else { return false }
+        let me = unsafeBitCast(a, to: Connection.self)()
+        return unsafeBitCast(b, to: SetProperty.self)(me, me, "SetsCursorInBackground" as CFString, kCFBooleanTrue) == 0
+    }()
+
+    /// Called on every update: the app underneath may set its own cursor in between.
+    func show(_ on: Bool) {
+        if on {
+            if allowed { NSCursor.pointingHand.set(); shown = true }
+        } else if shown {
+            shown = false
+            // Leave it alone if the app underneath has already chosen another one.
+            if let c = NSCursor.currentSystem, c.hotSpot != NSCursor.pointingHand.hotSpot { return }
+            NSCursor.arrow.set()
+        }
+    }
+}
+
 final class BuddyView: NSView {
     var onLeft: () -> Void = {}
     var onRight: () -> Void = {}
@@ -167,6 +204,8 @@ final class Buddy: NSObject, NSApplicationDelegate {
     var spring = Spring()
     var born = 0.0, last = 0.0, lastMove = 0.0, poofAt: Double?
     var lastDistance: CGFloat = 0, lastCursor = CGPoint.zero
+    var hovered = false, clock = 0.0, pace = 1.0  // seconds of animation played, and how fast it plays
+    let hand = Hand()
     var timer: Timer?, link: AnyObject?, fast: Bool?, dumped = 0
     var trace: FileHandle?
     let environment = ProcessInfo.processInfo.environment
@@ -301,7 +340,16 @@ final class Buddy: NSObject, NSApplicationDelegate {
 
         let p = cursor(), d = distance(from: p, to: rest)
         if d >= limit { return leave("away") }
-        spring.step(distance: d, limit: limit, away: (d - lastDistance) / dt, dt: dt)
+        // Only the character itself takes clicks; everything around it stays usable.
+        let s = spring.scale
+        let hit = CGRect(x: rest.midX - rest.width * s / 2, y: rest.midY - rest.height * s / 2, width: rest.width * s, height: rest.height * s)
+        let over = hit.contains(p) && t - born > 0.3
+        panel?.ignoresMouseEvents = !over
+        if over && !hovered { spring.hop() }
+        hovered = over
+        if cursorFile == nil { hand.show(over) }  // tests must not touch the real cursor
+
+        spring.step(distance: d, limit: limit, away: (d - lastDistance) / dt, dt: dt, hovered: over)
         if p != lastCursor { lastMove = t }
         lastCursor = p; lastDistance = d
         art.transform = CATransform3DMakeScale(spring.scale, spring.scale, 1)
@@ -309,19 +357,17 @@ final class Buddy: NSObject, NSApplicationDelegate {
         art.magnificationFilter = abs(spring.scale - 1) < 0.004 ? .nearest : .linear
         writeTrace(d)
 
-        // Only the character itself takes clicks; everything around it stays usable.
-        let s = spring.scale
-        let hit = CGRect(x: rest.midX - rest.width * s / 2, y: rest.midY - rest.height * s / 2, width: rest.width * s, height: rest.height * s)
-        panel?.ignoresMouseEvents = !(hit.contains(p) && t - born > 0.3)
-
-        let age = t - born, entranceTime = Double(entrance.count) / 24
-        if age < entranceTime {
-            if let f = entrance[min(entrance.count - 1, Int(age * 24))] { art.contents = f }
+        // Its own clock, so speeding up and calming down never skips a frame.
+        pace += ((over ? Tuning.hoverSpeed : 1) - pace) * (1 - exp(-Double(dt) / 0.12))
+        clock += Double(dt) * pace
+        let entranceTime = Double(entrance.count) / 24
+        if clock < entranceTime {
+            if let f = entrance[min(entrance.count - 1, Int(clock * 24))] { art.contents = f }
         } else {
-            if let f = loop[Int((age - entranceTime) * 12.5) % loop.count] { art.contents = f }
+            if let f = loop[Int((clock - entranceTime) * 12.5) % loop.count] { art.contents = f }
         }
-        let still = t - lastMove > 1 && spring.settled(at: Spring.target(distance: d, limit: limit))
-        if fast != nil { setFast(!still || age < entranceTime) }
+        let still = !over && t - lastMove > 1 && spring.settled(at: Spring.target(distance: d, limit: limit))
+        if fast != nil { setFast(!still || clock < entranceTime) }
     }
 
     func click() {
@@ -338,6 +384,7 @@ final class Buddy: NSObject, NSApplicationDelegate {
         if poofAt != nil { return }
         print(why); fflush(stdout)
         poofAt = now
+        hand.show(false)
         panel?.ignoresMouseEvents = true
         let s = max(0.5, spring.scale)
         art.transform = CATransform3DMakeScale(s, s, 1)
@@ -358,7 +405,7 @@ final class Buddy: NSObject, NSApplicationDelegate {
             FileManager.default.createFile(atPath: path, contents: nil)
             trace = FileHandle(forWritingAtPath: path)
         }
-        trace?.write(String(format: "%.5f %.2f %.5f\n", Date().timeIntervalSince1970, Double(d), Double(spring.scale)).data(using: .utf8)!)
+        trace?.write(String(format: "%.5f %.2f %.5f %.4f\n", Date().timeIntervalSince1970, Double(d), Double(spring.scale), clock).data(using: .utf8)!)
     }
 
     func dump() {
@@ -430,6 +477,14 @@ func selftest() -> Never {
     for _ in 0..<240 { play.step(distance: 0, limit: lim, away: 0, dt: 1.0 / 60) }
     check(String(format: "200 trips stay in bounds (%.2f to %.2f) and end at full size", Double(low), Double(high)),
           low > 0.15 && high < 1.3 && abs(play.scale - 1) < 0.001)
+    // Hovering: hops past its hover size, stays a bit bigger, comes back; restless edges cannot pump it up.
+    var h = Spring(), top: CGFloat = 1
+    h.hop(); for _ in 0..<240 { h.step(distance: 0, limit: lim, away: 0, dt: 1.0 / 60, hovered: true); top = max(top, h.scale) }
+    check(String(format: "hover hops to %.2f, rests at %.2f", Double(top), Double(h.scale)), top > Tuning.hoverScale + 0.04 && top < 1.28 && h.settled(at: Tuning.hoverScale))
+    for _ in 0..<240 { h.step(distance: 0, limit: lim, away: 0, dt: 1.0 / 60) }
+    check("back to full size after hovering", h.settled(at: 1))
+    top = 1; for i in 0..<2000 { let on = (i / 3) % 2 == 0; if on && i % 6 == 0 { h.hop() }; h.step(distance: 0, limit: lim, away: 0, dt: 1.0 / 60, hovered: on); top = max(top, h.scale) }
+    check(String(format: "hovering on and off quickly stays in bounds (%.2f)", Double(top)), top < 1.28)
     let quick = overshoot(0.12), slow = overshoot(1.5)
     check(String(format: "faster move bounces more (%.3f > %.3f)", Double(quick), Double(slow)), quick > slow + 0.03)
     let scr = CGRect(x: 0, y: 0, width: 1440, height: 900), b = CGSize(width: 137, height: 132)
